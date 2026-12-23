@@ -262,16 +262,20 @@ function Invoke-Robocopy($P, [string]$From, [string]$To, [string[]]$Options) {
     if ($code -ge 8) { throw "robocopy a échoué (code $code), un fichier est peut-être verrouillé. Détail : $log" }
 }
 
-# Miroir de $From vers $To. robocopy /MIR ne protège pas tout : quand il purge un dossier, ou le remplace par un
-# fichier, il ignore /XD, /XF et /XJ pour son contenu et vide la cible des jonctions, même hors du projet.
-function Copy-Mirror($P, $FromTree, [string]$From, $ToTree, [string]$To) {
-    # 1. Rien ne prend la place d'un élément que la synchro ne touche jamais.
+# Refuse si un élément de l'autre côté prend la place d'un élément que la synchro ne touche jamais.
+function Assert-NoClash($FromTree, $ToTree, [string]$To) {
     foreach ($rel in @($ToTree.Links) + @($ToTree.Skipped) + @($ToTree.Conflicts)) {
         $taken = $FromTree.Dirs.ContainsKey($rel)
         for ($path = $rel; $path -and -not $taken; $path = Get-Parent $path) { $taken = $FromTree.Files.ContainsKey($path) }
         if ($taken) { throw "Conflit de nom sur '$rel'. La synchro ne touche jamais un lien, un dossier exclu ou une copie en conflit, et l'autre côté a un autre élément à cet endroit. Déplacez cet élément, puis relancez : $To\$rel" }
     }
-    # 2. Les dossiers en trop sont retirés ici, sans suivre les liens, puis exclus de la purge.
+}
+
+# Miroir de $From vers $To. robocopy /MIR ne protège pas tout : quand il purge un dossier, ou le remplace par un
+# fichier, il ignore /XD, /XF et /XJ pour son contenu et vide la cible des jonctions, même hors du projet.
+function Copy-Mirror($P, $FromTree, [string]$From, $ToTree, [string]$To) {
+    Assert-NoClash $FromTree $ToTree $To
+    # Les dossiers en trop sont retirés ici, sans suivre les liens, puis exclus de la purge.
     $extra = @(foreach ($rel in $ToTree.Dirs.get_Keys()) {
         $parent = Get-Parent $rel
         $isTopmost = -not $parent -or $FromTree.Dirs.ContainsKey($parent)
@@ -301,6 +305,8 @@ function Sync-Project($P, [switch]$Overwrite) {
             else { "Le workspace n'a rien de nouveau : lancez 'init' pour les récupérer." }
             throw "Dropbox a changé depuis la dernière synchro ($($incoming.Count) fichier(s)) :`n  $(($incoming | Select-Object -First 10) -join "`n  ")`n$advice"
         }
+        # Avant le bloc suivant : un refus ne doit pas mettre à jour le manifeste.
+        Assert-NoClash $local $remote $P.Source
         try { Copy-Mirror $P $local $P.Workspace $remote $P.Source }
         finally {
             # Même après un échec partiel : ce que nous venons d'écrire n'est pas un changement externe.

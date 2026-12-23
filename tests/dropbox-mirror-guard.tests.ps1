@@ -175,6 +175,12 @@ $tests = [ordered]@{
         Check 'jonctions, .git et dist intacts dans Dropbox' ((Has "$source\lien") -and (Has "$source\.cache") -and (Has "$source\.git\HEAD") -and (Has "$source\dist\d.js"))
         Guard sync-now $source
         Check 'noms libérés : synchro acceptée' ($code -eq 0)
+        Put "$source\a.txt" 'version distante'; Put "$work\dist" 'un fichier'
+        Guard sync-now $source -Force
+        $refused = $code -eq 1
+        [IO.File]::Delete("$work\dist")
+        Guard sync-now $source
+        Check '-Force refusé : le changement de Dropbox reste protégé' ($refused -and $code -eq 1 -and (Text "$source\a.txt") -eq 'version distante')
     }
     symboliques = {
         # Créer un lien symbolique demande des droits d'administrateur ou le mode développeur de Windows.

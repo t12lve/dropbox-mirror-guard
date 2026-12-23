@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.claude/skills/dropbox-mirror-guard/scripts/dropbox-mirror-guard.ps1\" hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

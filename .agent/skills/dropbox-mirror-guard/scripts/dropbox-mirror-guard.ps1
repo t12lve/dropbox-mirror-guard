@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 $DefaultIdleMinutes = 10
 $ExcludedDirs = 'node_modules', '.git', 'target', 'dist', '.next', '.venv', '__pycache__', '.cache'
 $ConflictPatterns = '*conflicted copy*', '*copie en conflit*'
+$ConflictRegex = 'conflicted copy|copie en conflit'
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
 
 # --- Projets et état ---------------------------------------------------------
@@ -39,7 +40,8 @@ function Get-Project([string]$Drive, [string]$Name, [string]$Source) {
     $dir = "$guard\projects\$Name"
     [pscustomobject]@{
         Name = $Name; Source = $Source; Workspace = "$Drive\_vibe_work\$Name"
-        Dir = $dir; StateFile = "$dir\state.json"; Manifest = "$dir\manifest.txt"; Log = "$dir\guard.log"
+        Dir = $dir; StateFile = "$dir\state.json"; Manifest = "$dir\manifest.txt"
+        Log = "$dir\guard.log"; ErrorFile = "$dir\last-error.txt"
         WatcherLock = "$dir\watcher.lock"; SyncLock = "$dir\sync.lock"; StopFile = "$dir\stop"
         Quarantine = "$guard\quarantine\$Name"
     }
@@ -60,7 +62,8 @@ function Test-Under([string]$Path, [string]$Parent) {
 function Find-Project([string]$Path) {
     $drive = $Path.Substring(0, 2)
     $found = foreach ($file in @(Get-ChildItem "$drive\_vibe_work\.dropbox-mirror-guard\projects\*\state.json" -ErrorAction SilentlyContinue)) {
-        $state = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        # Un autre projet supprimé au même instant, ou abîmé, ne doit pas bloquer celui-ci.
+        try { $state = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
         $p = Get-Project $drive $file.Directory.Name $state.source
         if ((Test-Under $Path $p.Workspace) -or (Test-Under $Path $p.Source)) { $p }
     }
@@ -78,9 +81,18 @@ function Get-IdleMinutes($P) {
     [double](Get-Content -LiteralPath $P.StateFile -Raw -Encoding UTF8 | ConvertFrom-Json).idleMinutes
 }
 
+# Dropbox ou un antivirus tient parfois un fichier un instant : trois essais, comme robocopy /R:2 /W:2.
+function Invoke-Retry([scriptblock]$Action) {
+    for ($attempt = 1; ; $attempt++) {
+        try { & $Action; return }
+        catch { if ($attempt -ge 3) { throw }; Start-Sleep -Seconds 2 }
+    }
+}
+
 function Write-Atomic([string]$Path, [string[]]$Lines) {
     [IO.File]::WriteAllLines("$Path.tmp", $Lines)
-    Move-Item -LiteralPath "$Path.tmp" -Destination $Path -Force
+    if ([IO.File]::Exists($Path)) { Invoke-Retry { [IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) } }
+    else { [IO.File]::Move("$Path.tmp", $Path) }
 }
 
 function Save-State($P, [double]$Idle) {
@@ -88,7 +100,23 @@ function Save-State($P, [double]$Idle) {
 }
 
 function Write-Log($P, [string]$Message) {
-    try { Add-Content -LiteralPath $P.Log -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message" -Encoding UTF8 } catch { }
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $($Message -replace '\s*\r?\n\s*', ' | ')"
+    try { Add-Content -LiteralPath $P.Log -Value $line -Encoding UTF8 } catch { }
+}
+
+# Erreur de synchro non résolue, montrée par 'status' et par le hook. Effacée à la synchro réussie suivante.
+function Get-LastError($P) {
+    if (Test-Path -LiteralPath $P.ErrorFile) { [IO.File]::ReadAllText($P.ErrorFile) }
+}
+
+function Set-LastError($P, [string]$Message) {
+    if ((Get-LastError $P) -eq $Message) { return }
+    [IO.File]::WriteAllText($P.ErrorFile, $Message)
+    Write-Log $P "ERREUR : $Message"
+}
+
+function Clear-LastError($P) {
+    if (Test-Path -LiteralPath $P.ErrorFile) { Remove-Item -LiteralPath $P.ErrorFile }
 }
 
 # --- Verrous : Windows les libère si le processus meurt ----------------------
@@ -112,11 +140,16 @@ function Invoke-WithSyncLock($P, [int]$Seconds, [scriptblock]$Action) {
 
 # --- Arborescences -----------------------------------------------------------
 
-# Ne descend ni dans les dossiers exclus ni dans les liens.
 # Les dossiers Dropbox ont tous l'attribut ReparsePoint : seul LinkType identifie un vrai lien.
+function Test-Link($Entry) {
+    ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Entry.LinkType
+}
+
+# Ne descend ni dans les dossiers exclus ni dans les liens.
 function Get-Tree([string]$Root, [string[]]$Exclude = $ExcludedDirs) {
     $base = "\\?\$Root"
     $files = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+    $dirs = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
     $links = New-Object Collections.Generic.List[string]
     $gitDirs = New-Object Collections.Generic.List[string]
     $conflicts = New-Object Collections.Generic.List[string]
@@ -126,24 +159,29 @@ function Get-Tree([string]$Root, [string[]]$Exclude = $ExcludedDirs) {
         foreach ($e in $stack.Pop().EnumerateFileSystemInfos()) {
             $rel = $e.FullName.Substring($base.Length + 1)
             if ($e -is [IO.DirectoryInfo]) {
-                $isLink = ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $e.LinkType
+                $isLink = Test-Link $e
                 if ($Exclude -contains $e.Name) {
                     if ($e.Name -eq '.git' -and -not $isLink) { $gitDirs.Add($rel) }
                 }
                 elseif ($isLink) { $links.Add($rel) }
-                else { $stack.Push($e) }
+                else { $dirs[$rel] = $true; $stack.Push($e) }
             }
-            elseif ($e.Name -like $ConflictPatterns[0] -or $e.Name -like $ConflictPatterns[1]) { $conflicts.Add($rel) }
+            elseif ($e.Name -match $ConflictRegex) { $conflicts.Add($rel) }
             else { $files[$rel] = "$($e.Length)|$($e.LastWriteTimeUtc.Ticks)" }
         }
     }
-    [pscustomobject]@{ Files = $files; Links = $links; GitDirs = $gitDirs; Conflicts = $conflicts }
+    [pscustomobject]@{ Files = $files; Dirs = $dirs; Links = $links; GitDirs = $gitDirs; Conflicts = $conflicts }
 }
 
 # Chemins relatifs absents d'un côté, ou différents (taille ou date).
 function Compare-Files([hashtable]$A, [hashtable]$B) {
     foreach ($k in $A.get_Keys()) { if ($A[$k] -ne $B[$k]) { $k } }
     foreach ($k in $B.get_Keys()) { if (-not $A.ContainsKey($k)) { $k } }
+}
+
+# Changements d'un côté depuis la dernière synchro, que l'autre côté n'a pas.
+function Get-Changes([hashtable]$Files, [hashtable]$Other, [hashtable]$Base) {
+    foreach ($k in @(Compare-Files $Files $Base)) { if ($Files[$k] -ne $Other[$k]) { $k } }
 }
 
 function Save-Manifest($P, [hashtable]$Files) {
@@ -159,19 +197,25 @@ function Read-Manifest($P) {
     $files
 }
 
-function Remove-Tree([string]$Path) {
+# Supprime un dossier sans jamais suivre un lien. Relançable après un échec partiel.
+# -KeepHidden garde ce que l'autre côté ne voit pas et qui ne se régénère pas :
+# liens, dépôts .git et copies en conflit.
+function Remove-Tree([string]$Path, [switch]$KeepHidden) {
     $dir = New-Object IO.DirectoryInfo "\\?\$Path"
     foreach ($e in $dir.GetFileSystemInfos()) {
         if ($e -is [IO.DirectoryInfo]) {
-            # Supprime le lien seul, jamais le contenu de sa cible.
-            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($e.FullName, $false) }
-            else { Remove-Tree "$Path\$($e.Name)" }
+            $isLink = Test-Link $e
+            if ($KeepHidden -and ($isLink -or $e.Name -eq '.git')) { continue }
+            if ($isLink) { [IO.Directory]::Delete($e.FullName, $false) }
+            else { Remove-Tree "$Path\$($e.Name)" -KeepHidden:($KeepHidden -and $ExcludedDirs -notcontains $e.Name) }
         }
+        elseif ($KeepHidden -and $e.Name -match $ConflictRegex) { continue }
         else {
             if ($e.IsReadOnly) { $e.IsReadOnly = $false }
             $e.Delete()
         }
     }
+    if ($KeepHidden -and $dir.GetFileSystemInfos().Count) { return }
     if ($dir.Attributes -band [IO.FileAttributes]::ReadOnly) { $dir.Attributes = 'Directory' }
     [IO.Directory]::Delete($dir.FullName, $false)
 }
@@ -182,45 +226,97 @@ function Invoke-Robocopy($P, [string]$From, [string]$To, [string[]]$Options) {
     $log = "$($P.Dir)\robocopy.log"
     & "$env:SystemRoot\System32\robocopy.exe" $From $To /MIR /XJ /R:2 /W:2 /NP "/UNILOG:$log" @Options | Out-Null
     $code = $LASTEXITCODE
-    if ($code -ge 8) { throw "robocopy a échoué (code $code). Détail : $log" }
+    if ($code -ge 8) { throw "robocopy a échoué (code $code), un fichier est peut-être verrouillé. Détail : $log" }
 }
 
-# /XJ seul ne suffit pas : /MIR vide la cible d'une jonction en trop côté destination.
-# Chaque lien est donc exclu par son chemin complet, des deux côtés.
-function Get-MirrorOptions([string]$From, [string]$To, [string[]]$Links) {
-    '/XD'; $ExcludedDirs
-    foreach ($l in $Links) { "$From\$l"; "$To\$l" }
-    '/XF'; $ConflictPatterns
-}
-
-# À appeler sous le verrou de synchro.
-function Sync-Project($P, [switch]$Overwrite) {
-    if (-not (Test-Path -LiteralPath $P.Workspace)) { throw "Workspace absent : $($P.Workspace). Rien n'a été synchronisé." }
-    if (-not (Test-Path -LiteralPath $P.Source)) { throw "Dossier Dropbox absent : $($P.Source). Rien n'a été synchronisé." }
-    $local = Get-Tree $P.Workspace
-    $remote = Get-Tree $P.Source
-    $base = Read-Manifest $P
-    if ($local.Files.get_Count() -eq 0 -and $base.get_Count() -gt 0) {
-        throw "Workspace vide : synchro refusée, elle effacerait le projet dans Dropbox."
-    }
-    if (-not $Overwrite) {
-        $changed = @(Compare-Files $remote.Files $base | Where-Object { $remote.Files[$_] -ne $local.Files[$_] })
-        if ($changed.Count) {
-            $list = ($changed | Select-Object -First 10) -join "`n  "
-            throw "Dropbox a changé depuis la dernière synchro ($($changed.Count) fichier(s)) :`n  $list`nReportez ces changements dans le workspace, ou utilisez -Force pour les écraser."
+# Miroir de $From vers $To. Quand robocopy /MIR purge un dossier en trop, il ignore /XD et /XF pour son
+# contenu, suit les jonctions et vide leur cible, même hors du projet. Ces dossiers sont donc retirés ici,
+# sans suivre les liens, puis exclus de la purge.
+function Copy-Mirror($P, $FromTree, [string]$From, $ToTree, [string]$To) {
+    $extra = @(foreach ($rel in $ToTree.Dirs.get_Keys()) {
+        $parent = $rel.Substring(0, [Math]::Max(0, $rel.LastIndexOf('\')))
+        $isTopmost = -not $parent -or $FromTree.Dirs.ContainsKey($parent)
+        if ($isTopmost -and -not $FromTree.Dirs.ContainsKey($rel) -and $FromTree.Links -notcontains $rel) { $rel }
+    })
+    $hidden = @($ToTree.Links) + @($ToTree.GitDirs) + @($ToTree.Conflicts)
+    foreach ($rel in $extra) {
+        if ($FromTree.Files.ContainsKey($rel) -and @($hidden | Where-Object { Test-Under $_ $rel }).Count) {
+            throw "Le fichier '$rel' remplace un dossier qui contient encore un lien, un dépôt .git ou une copie en conflit : $To\$rel. Déplacez ce contenu, puis relancez."
         }
     }
+    foreach ($rel in $extra) { Invoke-Retry { Remove-Tree "$To\$rel" -KeepHidden } }
+
+    $skip = @(foreach ($l in @($FromTree.Links) + @($ToTree.Links)) { "$From\$l"; "$To\$l" }) + @(foreach ($rel in $extra) { "$To\$rel" })
+    Invoke-Robocopy $P $From $To (@('/XD') + $ExcludedDirs + $skip + @('/XF') + $ConflictPatterns)
+}
+
+# Workspace -> Dropbox. À appeler sous le verrou de synchro.
+function Sync-Project($P, [switch]$Overwrite) {
     try {
-        Invoke-Robocopy $P $P.Workspace $P.Source (Get-MirrorOptions $P.Workspace $P.Source (@($local.Links) + @($remote.Links)))
+        if (-not (Test-Path -LiteralPath $P.Workspace)) { throw "Workspace absent : $($P.Workspace). Rien n'a été synchronisé." }
+        if (-not (Test-Path -LiteralPath $P.Source)) { throw "Dossier Dropbox absent : $($P.Source). Rien n'a été synchronisé." }
+        $local = Get-Tree $P.Workspace
+        $remote = Get-Tree $P.Source
+        $base = Read-Manifest $P
+        if ($local.Files.get_Count() -eq 0 -and $base.get_Count() -gt 0) {
+            throw "Workspace vide : synchro refusée, elle effacerait le projet dans Dropbox."
+        }
+        $incoming = @(Get-Changes $remote.Files $local.Files $base)
+        if ($incoming.Count -and -not $Overwrite) {
+            $advice = if (@(Get-Changes $local.Files $remote.Files $base).Count) { 'Reportez ces changements dans le workspace, ou utilisez -Force pour les écraser.' }
+            else { "Le workspace n'a rien de nouveau : lancez 'init' pour les récupérer." }
+            throw "Dropbox a changé depuis la dernière synchro ($($incoming.Count) fichier(s)) :`n  $(($incoming | Select-Object -First 10) -join "`n  ")`n$advice"
+        }
+        try { Copy-Mirror $P $local $P.Workspace $remote $P.Source }
+        finally {
+            # Même après un échec partiel : ce que nous venons d'écrire n'est pas un changement externe.
+            Save-Manifest $P (Get-Tree $P.Source).Files
+        }
     }
-    finally {
-        # Même après un échec partiel : ce que nous venons d'écrire n'est pas un changement externe.
-        Save-Manifest $P (Get-Tree $P.Source).Files
+    catch {
+        Set-LastError $P $_.Exception.GetBaseException().Message
+        throw
     }
+    Clear-LastError $P
     Write-Log $P 'Synchro OK'
 }
 
+# Dropbox -> workspace existant, seulement si le workspace n'a rien à perdre. Sous le verrou de synchro.
+function Update-Workspace($P) {
+    $local = Get-Tree $P.Workspace
+    $remote = Get-Tree $P.Source
+    $base = Read-Manifest $P
+    $incoming = @(Get-Changes $remote.Files $local.Files $base)
+    if (-not $incoming.Count) { return }
+    if (@(Get-Changes $local.Files $remote.Files $base).Count) {
+        Write-Output "ATTENTION : Dropbox et le workspace ont changé tous les deux. Rien n'a été copié. Fichiers changés dans Dropbox :`n  $(($incoming | Select-Object -First 10) -join "`n  ")"
+        return
+    }
+    Copy-Mirror $P $remote $P.Source $local $P.Workspace
+    Save-Manifest $P $remote.Files
+    Clear-LastError $P
+    Write-Log $P "Workspace mis à jour depuis Dropbox ($($incoming.Count) fichier(s))"
+    Write-Output "Mis à jour depuis Dropbox : $($incoming.Count) fichier(s). L'historique .git local n'est pas modifié."
+}
+
 # --- Watcher -----------------------------------------------------------------
+
+# Notification Windows native. Sans effet si le système ne les permet pas.
+function Show-Notification($P, [string]$Message) {
+    try {
+        [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02')
+        $text = $xml.GetElementsByTagName('text')
+        [void]$text.Item(0).AppendChild($xml.CreateTextNode("Dropbox n'est pas à jour : $($P.Name)"))
+        [void]$text.Item(1).AppendChild($xml.CreateTextNode($Message))
+        $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+        $toast.Group = 'dropbox-mirror-guard'
+        $toast.Tag = $P.Name.Substring(0, [Math]::Min(64, $P.Name.Length))
+        $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast)
+    }
+    catch { Write-Log $P "Notification impossible : $($_.Exception.GetBaseException().Message)" }
+}
 
 function Test-Watcher($P) {
     if (-not (Test-Path -LiteralPath $P.WatcherLock)) { return $false }
@@ -245,10 +341,12 @@ function Start-Watcher($P) {
 
 function Stop-Watcher($P) {
     [IO.File]::WriteAllText($P.StopFile, '')
-    $lock = Open-Lock $P.WatcherLock 60
-    if (-not $lock) { throw "Le watcher ne s'arrête pas. Réessayez ensuite." }
-    $lock.Dispose()
-    Remove-Item -LiteralPath $P.StopFile
+    try {
+        $lock = Open-Lock $P.WatcherLock 60
+        if (-not $lock) { throw "Le watcher ne s'arrête pas. Réessayez ensuite." }
+        $lock.Dispose()
+    }
+    finally { Remove-Item -LiteralPath $P.StopFile }
 }
 
 function Invoke-Watcher($P) {
@@ -257,29 +355,46 @@ function Invoke-Watcher($P) {
     if (-not $lock) { return }
     try {
         Write-Log $P "Watcher démarré (PID $PID)"
-        $previous = $null
+        $previous = $null; $lastMessage = $null; $notified = $null
         $pending = $true   # rattrape les changements faits pendant l'arrêt du watcher
         $lastChange = Get-Date
-        while ((Test-Path -LiteralPath $P.StateFile) -and (Test-Path -LiteralPath $P.Workspace)) {
+        while (Test-Path -LiteralPath $P.Workspace) {
             $poll = 15
             try {
                 $idle = Get-IdleMinutes $P
-                $poll = [Math]::Max(1, [Math]::Min(15, $idle * 15))
+                $scan = [Diagnostics.Stopwatch]::StartNew()
                 $current = (Get-Tree $P.Workspace).Files
+                # Grand projet : les parcours s'espacent pour occuper au plus 5 % du temps.
+                $poll = [Math]::Max([Math]::Max(1, [Math]::Min(15, $idle * 15)), 20 * $scan.Elapsed.TotalSeconds)
                 if ($previous -and @(Compare-Files $current $previous).Count) {
                     $pending = $true
                     $lastChange = Get-Date
                 }
                 $previous = $current
+                $lastMessage = $null
                 if ($pending -and ((Get-Date) - $lastChange).TotalMinutes -ge $idle) {
                     if (@(Compare-Files $current (Read-Manifest $P)).Count) {
-                        Invoke-WithSyncLock $P 0 { Sync-Project $P }
+                        # Verrou pris : une commande manuelle est en cours, nouvel essai au prochain passage.
+                        $sync = Open-Lock $P.SyncLock 0
+                        if ($sync) {
+                            try { Sync-Project $P } finally { $sync.Dispose() }
+                            $pending = $false
+                        }
                     }
-                    $pending = $false
+                    else { Clear-LastError $P; $pending = $false }
+                    if (-not $pending) { $notified = $null }
                 }
             }
             catch {
-                Write-Log $P "ERREUR watcher : $($_.Exception.Message)"
+                $message = $_.Exception.GetBaseException().Message
+                # Un dossier supprimé pendant le parcours est normal. La même erreur deux fois de suite ne l'est pas.
+                if ($message -eq $lastMessage) { Set-LastError $P $message }
+                $lastMessage = $message
+                if ((Get-LastError $P) -eq $message -and $notified -ne $message) {
+                    Show-Notification $P $message
+                    $notified = $message
+                }
+                $pending = $true
                 $lastChange = Get-Date   # nouvel essai après une période d'inactivité
             }
             $wake = (Get-Date).AddSeconds($poll)
@@ -314,17 +429,20 @@ function Invoke-Init {
         if ((Test-Path -LiteralPath $p.StateFile) -and (Test-Path -LiteralPath $p.Workspace)) {
             if ($IdleMinutes) { Save-State $p $IdleMinutes }
             Write-Output "Workspace existant réutilisé : $($p.Workspace)"
+            Update-Workspace $p
         }
         else {
             # Le clone est préparé à part : un clone partiel ne devient jamais un workspace synchronisable.
             $clone = "$($p.Dir)\clone"
+            [void][IO.Directory]::CreateDirectory($clone)
             $tree = Get-Tree $p.Source
-            Invoke-Robocopy $p $p.Source $clone (Get-MirrorOptions $p.Source $clone $tree.Links)
+            Copy-Mirror $p $tree $p.Source (Get-Tree $clone) $clone
             # .git est copié sans filtre : une branche peut s'appeler 'dist' ou 'target'.
             foreach ($g in $tree.GitDirs) { Invoke-Robocopy $p "$($p.Source)\$g" "$clone\$g" @() }
             Save-Manifest $p $tree.Files
             Save-State $p $(if ($IdleMinutes) { $IdleMinutes } else { $DefaultIdleMinutes })
             [IO.Directory]::Move($clone, $p.Workspace)
+            Clear-LastError $p
             Write-Log $p 'Clone OK'
             Write-Output "Workspace créé : $($p.Workspace)"
         }
@@ -332,10 +450,12 @@ function Invoke-Init {
     Write-Output "Watcher : $(Start-Watcher $p) (synchro après $(Get-IdleMinutes $p) min d'inactivité)"
 }
 
+# Redémarre toujours le watcher : c'est aussi la façon d'appliquer une mise à jour du script.
 function Invoke-Watch {
     $p = Get-ReadyProject
     if (-not (Test-Path -LiteralPath $p.Workspace)) { throw "Workspace absent : $($p.Workspace). Lancez 'init'." }
     if ($IdleMinutes) { Save-State $p $IdleMinutes }
+    if (Test-Watcher $p) { Stop-Watcher $p }
     Write-Output "Watcher : $(Start-Watcher $p) (synchro après $(Get-IdleMinutes $p) min d'inactivité)"
 }
 
@@ -347,15 +467,22 @@ function Invoke-SyncNow {
 
 function Invoke-Status {
     $p = Get-ReadyProject
-    $hasWorkspace = Test-Path -LiteralPath $p.Workspace
-    $pending = if ($hasWorkspace) { @(Compare-Files (Get-Tree $p.Workspace).Files (Read-Manifest $p)).Count } else { 'workspace absent' }
     Write-Output "Projet     : $($p.Name)"
     Write-Output "Dropbox    : $($p.Source)"
     Write-Output "Workspace  : $($p.Workspace)"
     Write-Output "Watcher    : $(if (Test-Watcher $p) { 'actif' } else { 'arrêté' })"
     Write-Output "Inactivité : $(Get-IdleMinutes $p) min"
-    Write-Output "En attente : $pending fichier(s)"
+    if ((Test-Path -LiteralPath $p.Workspace) -and (Test-Path -LiteralPath $p.Source)) {
+        $local = (Get-Tree $p.Workspace).Files
+        $remote = (Get-Tree $p.Source).Files
+        $base = Read-Manifest $p
+        Write-Output "À envoyer  : $(@(Get-Changes $local $remote $base).Count) fichier(s)"
+        Write-Output "À recevoir : $(@(Get-Changes $remote $local $base).Count) fichier(s)"
+    }
+    else { Write-Output "ATTENTION  : le workspace ou le dossier Dropbox est absent." }
     Write-Output "Journal    : $(Get-Content -LiteralPath $p.Log -Tail 1 -Encoding UTF8)"
+    $problem = Get-LastError $p
+    if ($problem) { Write-Output "BLOQUÉ     : $problem" }
 }
 
 function Invoke-Dedupe {
@@ -368,7 +495,7 @@ function Invoke-Dedupe {
     $target = "$($p.Quarantine)\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     $moved = 0; $kept = 0; $failed = 0
     foreach ($rel in $conflicts) {
-        $original = $rel -replace '\s*\([^()\\]*(conflicted copy|copie en conflit)[^()\\]*\)', ''
+        $original = $rel -replace "\s*\([^()\\]*($ConflictRegex)[^()\\]*\)", ''
         if ($original -eq $rel -or -not (Test-Path -LiteralPath "$($p.Source)\$original")) {
             $kept++
             Write-Output "CONSERVÉ (original introuvable) : $rel"
@@ -381,7 +508,7 @@ function Invoke-Dedupe {
             $moved++
             Write-Output "DÉPLACÉ : $rel"
         }
-        catch { $failed++; Write-Output "ÉCHEC : $rel ($($_.Exception.Message))" }
+        catch { $failed++; Write-Output "ÉCHEC : $rel ($($_.Exception.GetBaseException().Message))" }
     }
     if ($Apply) { Write-Output "$moved déplacé(s), $kept conservé(s), $failed échec(s). Quarantaine : $target" }
     else { Write-Output "Simulation : $($conflicts.Count - $kept) à déplacer, $kept conservé(s). Rien n'a été modifié. Ajoutez -Apply pour agir." }
@@ -431,30 +558,43 @@ function Invoke-Cleanup {
 
             # Renommage avant suppression : si un fichier est verrouillé, rien n'est supprimé.
             try { [IO.Directory]::Move($p.Workspace, "$($p.Dir)\deleting-$([guid]::NewGuid().ToString('N'))") }
-            catch { throw "Workspace utilisé par un autre programme (terminal, éditeur, serveur) : fermez-le puis relancez. $($_.Exception.Message)" }
+            catch { throw "Workspace utilisé par un autre programme (terminal, éditeur, serveur) : fermez-le puis relancez. $($_.Exception.GetBaseException().Message)" }
             Remove-Item -LiteralPath $p.StateFile
         }
         catch {
-            $failure = $_
-            Write-Log $p "ERREUR cleanup : $($failure.Exception.Message)"
+            $failure = $_.Exception.GetBaseException().Message
+            Write-Log $p "Cleanup annulé : $failure"
             if ($wasActive) { [void](Start-Watcher $p) }
-            throw "Cleanup annulé, workspace conservé. $($failure.Exception.Message)"
+            throw "Cleanup annulé, workspace conservé. $failure"
         }
     }
-    Remove-Tree $p.Dir
+    try { Invoke-Retry { Remove-Tree $p.Dir } }
+    catch { throw "Dropbox est à jour, mais la suppression locale est incomplète. Supprimez ce dossier à la main : $($p.Dir). $($_.Exception.GetBaseException().Message)" }
     Write-Output "Workspace supprimé. Copie de référence : $($p.Source)"
 }
 
 # Hook UserPromptSubmit : silencieux si tout va bien, ne bloque jamais le prompt.
 function Invoke-Hook {
+    $reply = @{}
     try {
         $reader = New-Object IO.StreamReader ([Console]::OpenStandardInput()), ([Text.Encoding]::UTF8)
         $cwd = ($reader.ReadToEnd() | ConvertFrom-Json).cwd
         if ($cwd -notmatch '^[A-Za-z]:[\\/].') { return }
-        $p = Find-Project (Get-FullPath $cwd)
-        if ($p -and (Test-Path -LiteralPath $p.Workspace)) { [void](Start-Watcher $p) }
+        $cwd = Get-FullPath $cwd
+        $p = Find-Project $cwd
+        if (-not $p -or -not (Test-Path -LiteralPath $p.Workspace)) { return }
+        [void](Start-Watcher $p)
+        $problem = Get-LastError $p
+        if ($problem) { $reply.systemMessage = "dropbox-mirror-guard : synchro bloquée pour $($p.Name). $problem" }
+        if (-not (Test-Under $cwd $p.Workspace)) {
+            $reply.hookSpecificOutput = @{
+                hookEventName = 'UserPromptSubmit'
+                additionalContext = "dropbox-mirror-guard : ce dossier est la copie Dropbox de $($p.Name). Faites les modifications dans le workspace local : $($p.Workspace)"
+            }
+        }
     }
-    catch { @{ systemMessage = "dropbox-mirror-guard : $($_.Exception.Message)" } | ConvertTo-Json -Compress }
+    catch { $reply.systemMessage = "dropbox-mirror-guard : $($_.Exception.GetBaseException().Message)" }
+    if ($reply.Count) { $reply | ConvertTo-Json -Compress }
 }
 
 try {
@@ -471,6 +611,6 @@ try {
     exit 0
 }
 catch {
-    [Console]::Error.WriteLine("ERREUR : $($_.Exception.Message)")
+    [Console]::Error.WriteLine("ERREUR : $($_.Exception.GetBaseException().Message)")
     exit 1
 }

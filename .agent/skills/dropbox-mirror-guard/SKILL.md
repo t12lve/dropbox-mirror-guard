@@ -1,6 +1,7 @@
 ---
 name: dropbox-mirror-guard
 description: Use when a project lives in a Dropbox folder on Windows and coding there hits file locks, EBUSY, EPERM, "file in use" or "conflicted copy" files, or when the user asks to vibe code outside Dropbox, create a local mirror workspace, sync a workspace back to Dropbox, remove Dropbox conflict copies, or free the local mirror. Déclencheurs - verrous Dropbox, fichier verrouillé, copie en conflit, workspace local, _vibe_work, synchro miroir, nettoyer le miroir.
+license: MIT
 ---
 
 # Dropbox Mirror Guard
@@ -12,16 +13,16 @@ Travaillez dans `<Drive>:\_vibe_work\<Projet>`, jamais dans le dossier Dropbox. 
 Ces commandes fonctionnent telles quelles dans PowerShell et dans Git Bash. Remplacez seulement le chemin du projet : dossier Dropbox ou workspace. Si le skill est installé ailleurs que dans `~/.claude/skills`, adaptez aussi le chemin du script.
 
 ```powershell
-# Cloner le projet et démarrer le watcher (relançable sans risque)
+# Cloner le projet et démarrer le watcher. Relancé : récupère les changements de Dropbox si le workspace n'a rien de nouveau
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude/skills/dropbox-mirror-guard/scripts/dropbox-mirror-guard.ps1" init "D:\Dropbox\MesProjets\MonApp"
 
-# Redémarrer le watcher, ou changer le délai d'inactivité (minutes)
+# Redémarrer le watcher (aussi après une mise à jour du skill), ou changer le délai d'inactivité en minutes
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude/skills/dropbox-mirror-guard/scripts/dropbox-mirror-guard.ps1" watch "D:\Dropbox\MesProjets\MonApp" -IdleMinutes 5
 
 # Synchroniser maintenant
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude/skills/dropbox-mirror-guard/scripts/dropbox-mirror-guard.ps1" sync-now "D:\Dropbox\MesProjets\MonApp"
 
-# État du watcher et fichiers en attente
+# État du watcher, fichiers à envoyer et à recevoir, refus en cours
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude/skills/dropbox-mirror-guard/scripts/dropbox-mirror-guard.ps1" status "D:\Dropbox\MesProjets\MonApp"
 
 # Lister les copies en conflit (simulation, rien n'est modifié)
@@ -35,8 +36,8 @@ Code de sortie : `0` = succès, `1` = refus ou échec, avec la raison sur stderr
 
 ## Procédure pour l'agent
 
-1. Lancez `init`. Lisez le chemin `Workspace` affiché.
-2. Faites **toutes** les modifications, installations et builds dans ce workspace.
+1. Lancez `init` au début de la session. Lisez le chemin `Workspace` affiché et toute ligne `ATTENTION`.
+2. Faites **toutes** les modifications, installations et builds dans ce workspace. Si la session est ouverte ailleurs, demandez l'accès à ce dossier (`/add-dir` dans Claude Code).
 3. Avant de dire que le travail est dans Dropbox, lancez `sync-now` et vérifiez le code `0`.
 4. Lancez `cleanup` seulement si l'utilisateur le demande, depuis un dossier hors du workspace. Une session ouverte dans le workspace bloque sa suppression.
 
@@ -44,7 +45,7 @@ Demandez l'accord de l'utilisateur avant ces options :
 
 | Option | Effet |
 |---|---|
-| `dedupe -Apply` | Déplace les copies en conflit vers `<Drive>:\_vibe_work\.dropbox-mirror-guard\quarantine\`. Une copie sans fichier original est conservée. |
+| `dedupe -Apply` | Déplace les copies en conflit vers `<Drive>:\_vibe_work\.dropbox-mirror-guard\quarantine\`, jamais vidé automatiquement. Une copie sans fichier original est conservée. |
 | `sync-now -Force`, `cleanup -Force` | Écrase les changements faits dans Dropbox depuis la dernière synchro. |
 | `cleanup -IncludeGit` | Copie le `.git` local dans Dropbox. L'ancien `.git` va en quarantaine. |
 | `cleanup -DiscardGit` | Abandonne l'historique git local non sauvegardé. |
@@ -53,20 +54,36 @@ Demandez l'accord de l'utilisateur avant ces options :
 
 | Message | Action |
 |---|---|
-| `Dropbox a changé depuis la dernière synchro` | Comparez les fichiers listés. Reportez la version voulue dans le workspace, puis relancez. Un fichier identique des deux côtés n'est plus signalé. |
+| `Dropbox a changé depuis la dernière synchro` | Si le message conseille `init`, lancez `init`. Sinon, comparez les fichiers listés, copiez la version voulue dans le workspace, puis relancez. |
+| `ATTENTION : Dropbox et le workspace ont changé` | Même comparaison. `init` n'a rien copié. |
+| `remplace un dossier qui contient encore un lien` | Montrez à l'utilisateur ce que contient ce dossier Dropbox. Déplacez-le avec son accord. |
 | `Historique git local non sauvegardé` | Proposez un `git push`, puis demandez : `-IncludeGit` ou `-DiscardGit`. |
 | `Workspace utilisé par un autre programme` | Fermez les terminaux, éditeurs et serveurs ouverts dans le workspace. |
 | `robocopy a échoué` | Lisez le journal indiqué. Un fichier est souvent verrouillé : attendez, puis relancez. |
 
-Ne contournez pas un refus en supprimant le workspace ou en lançant `robocopy /MIR` à la main.
+Ne contournez pas un refus en supprimant le workspace ou en lançant `robocopy /MIR` à la main. `/MIR` traverse les jonctions et peut effacer des fichiers hors du projet.
+
+Si le watcher est bloqué, Windows affiche une notification. `status` et le hook montrent la raison jusqu'à la synchro réussie suivante.
 
 ## Ce qui n'est pas synchronisé
 
-- `node_modules`, `.git`, `target`, `dist`, `.next`, `.venv`, `__pycache__`, `.cache`, à tous les niveaux. `init` copie quand même `.git` vers le workspace pour que git fonctionne. Les autres sont à régénérer (`npm install`, build). `cleanup` supprime leur version locale. Leur version Dropbox n'est jamais touchée.
-- Les jonctions, les liens symboliques de dossiers et les copies en conflit.
+- `node_modules`, `.git`, `target`, `dist`, `.next`, `.venv`, `__pycache__`, `.cache`, à tous les niveaux. `init` copie quand même `.git` vers le workspace pour que git fonctionne. Les autres sont à régénérer (`npm install`, build). `cleanup` supprime leur version locale.
+- Les jonctions, les liens symboliques et les copies en conflit.
+
+Un dossier supprimé du workspace est aussi supprimé de Dropbox, avec ses `node_modules` et autres dossiers régénérables. Ses copies en conflit, ses `.git` et ses liens restent dans Dropbox.
+
+Si git suit un dossier `dist` ou `target`, il l'affiche comme supprimé dans le workspace. N'utilisez pas `git add -A` dans ce cas.
+
+Un programme qui écrit sans arrêt dans le workspace (journal, base SQLite) empêche la synchro automatique. Lancez alors `sync-now`.
 
 ## Démarrage automatique (Claude Code)
 
-Fusionnez [assets/settings.local.json](assets/settings.local.json) dans `.claude/settings.local.json` du workspace. Gardez les hooks déjà présents. À chaque prompt, le hook démarre le watcher si le dossier courant appartient à un projet initialisé. Sinon, il ne fait rien.
+Fusionnez [assets/settings.local.json](assets/settings.local.json) dans `.claude/settings.local.json` du workspace. Gardez les hooks déjà présents. À chaque prompt, si le dossier courant appartient à un projet initialisé, le hook :
+
+- démarre le watcher s'il est arrêté ;
+- affiche la raison d'une synchro bloquée ;
+- rappelle le chemin du workspace si la session est ouverte dans le dossier Dropbox.
+
+Sinon, il ne fait rien. Il ne bloque jamais le prompt.
 
 Antigravity n'utilise pas ce hook : lancez `init` ou `watch` au début de la session.

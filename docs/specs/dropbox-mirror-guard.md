@@ -3,18 +3,23 @@
 ## Comportement
 
 - Le workspace est toujours `<Drive>:\_vibe_work\<Projet>`, sur le disque du projet Dropbox.
-- `init` clone le projet et démarre un seul watcher par projet. Un second `init` ne recopie rien.
+- `init` clone le projet et démarre un seul watcher par projet. Relancé, il récupère les changements de Dropbox si le workspace n'a rien de nouveau.
 - Le watcher lance `robocopy /MIR` vers Dropbox après `IdleMinutes` sans modification.
+- `watch` redémarre le watcher.
 - `dedupe` simule par défaut. `-Apply` déplace les copies en quarantaine.
 - `cleanup` supprime le workspace seulement après une synchro réussie (`robocopy` < 8).
 
 ## Critères d'acceptation
 
 - Ajouts, modifications et suppressions du workspace arrivent dans Dropbox.
-- Les dossiers exclus, les copies en conflit et la cible des jonctions survivent à une synchro côté Dropbox.
+- Aucune opération ne modifie la cible d'une jonction, même si le dossier qui la contient est supprimé.
+- Les copies en conflit, les `.git` et les liens présents dans Dropbox survivent à toute synchro.
+- Les dossiers exclus survivent dans Dropbox tant que leur dossier parent existe dans le workspace.
 - Aucune synchro ne part d'un workspace absent, vide ou cloné partiellement.
+- `init` ne remplace jamais une modification locale.
 - Si `robocopy` échoue pendant `cleanup`, le workspace reste intact et le watcher repart.
-- Le hook est silencieux et sort toujours avec le code 0.
+- Un refus du watcher produit une notification Windows. `status` et le hook le montrent jusqu'à sa résolution.
+- Le hook sort toujours avec le code 0. Il est silencieux si tout va bien.
 
 ## Configuration
 
@@ -26,6 +31,7 @@
 |---|---|---|
 | `.git` est exclu de la synchro | Copié à l'`init`. `cleanup` refuse s'il diffère de Dropbox. | Sinon les commits locaux seraient perdus. |
 | Dropbox modifié ailleurs | Synchro refusée, sauf `-Force`. | `/MIR` effacerait ce travail. |
+| Dossier supprimé qui contient des éléments invisibles | `node_modules` et autres dossiers régénérables sont supprimés. Conflits, `.git` et liens restent. | Rien d'irremplaçable ne disparaît sans être vu. |
 | « Nettoyer » les conflits | Quarantaine, pas de suppression. | Réversible. |
 | Deux projets de même nom | Le second `init` est refusé. | Le chemin imposé est identique. |
 | Hôte PowerShell | Windows PowerShell 5.1. | Présent sur tout Windows 11. |

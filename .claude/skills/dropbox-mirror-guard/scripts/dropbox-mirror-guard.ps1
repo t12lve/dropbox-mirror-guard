@@ -140,10 +140,39 @@ function Invoke-WithSyncLock($P, [int]$Seconds, [scriptblock]$Action) {
 
 # --- Arborescences -----------------------------------------------------------
 
-# Les dossiers Dropbox ont tous l'attribut ReparsePoint : seul LinkType identifie un vrai lien.
-function Test-Link($Entry) {
-    ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Entry.LinkType
+# Jonction ou lien symbolique vers un dossier. L'attribut ne suffit pas : Dropbox le pose sur tout ce qu'il gère.
+function Test-Link([IO.DirectoryInfo]$Dir) {
+    ($Dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Dir.LinkType
 }
+
+# Lien symbolique vers un fichier. Dropbox peut retarder de 2 secondes chaque ouverture d'un fichier, et LinkType
+# l'ouvre : le type est donc lu dans le dossier parent, et seulement pour un fichier vide qui a l'attribut.
+function Test-FileLink([IO.FileInfo]$File) {
+    if ($File.Length -or -not ($File.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    if (-not ('DropboxMirrorGuard.Native' -as [type])) {
+        Add-Type -Namespace DropboxMirrorGuard -Name Native -MemberDefinition '
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+            struct FindData {
+                public uint Attributes; public long Created, Accessed, Written; public uint SizeHigh, SizeLow, Tag, Reserved;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+            }
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            static extern IntPtr FindFirstFileW(string path, out FindData data);
+            [DllImport("kernel32.dll")]
+            static extern bool FindClose(IntPtr handle);
+            public static bool IsSymbolicLink(string path) {
+                FindData data;
+                IntPtr handle = FindFirstFileW(path, out data);
+                if (handle == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                FindClose(handle);
+                return data.Tag == 0xA000000C;
+            }'
+    }
+    [DropboxMirrorGuard.Native]::IsSymbolicLink($File.FullName)
+}
+
+function Get-Parent([string]$Relative) { $Relative.Substring(0, [Math]::Max(0, $Relative.LastIndexOf('\'))) }
 
 # Ne descend ni dans les dossiers exclus ni dans les liens.
 function Get-Tree([string]$Root, [string[]]$Exclude = $ExcludedDirs) {
@@ -151,6 +180,7 @@ function Get-Tree([string]$Root, [string[]]$Exclude = $ExcludedDirs) {
     $files = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
     $dirs = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
     $links = New-Object Collections.Generic.List[string]
+    $skipped = New-Object Collections.Generic.List[string]
     $gitDirs = New-Object Collections.Generic.List[string]
     $conflicts = New-Object Collections.Generic.List[string]
     $stack = New-Object Collections.Generic.Stack[IO.DirectoryInfo]
@@ -161,16 +191,18 @@ function Get-Tree([string]$Root, [string[]]$Exclude = $ExcludedDirs) {
             if ($e -is [IO.DirectoryInfo]) {
                 $isLink = Test-Link $e
                 if ($Exclude -contains $e.Name) {
+                    $skipped.Add($rel)
                     if ($e.Name -eq '.git' -and -not $isLink) { $gitDirs.Add($rel) }
                 }
                 elseif ($isLink) { $links.Add($rel) }
                 else { $dirs[$rel] = $true; $stack.Push($e) }
             }
             elseif ($e.Name -match $ConflictRegex) { $conflicts.Add($rel) }
+            elseif (-not $e.Length -and (Test-FileLink $e)) { $links.Add($rel) }
             else { $files[$rel] = "$($e.Length)|$($e.LastWriteTimeUtc.Ticks)" }
         }
     }
-    [pscustomobject]@{ Files = $files; Dirs = $dirs; Links = $links; GitDirs = $gitDirs; Conflicts = $conflicts }
+    [pscustomobject]@{ Files = $files; Dirs = $dirs; Links = $links; Skipped = $skipped; GitDirs = $gitDirs; Conflicts = $conflicts }
 }
 
 # Chemins relatifs absents d'un côté, ou différents (taille ou date).
@@ -209,7 +241,7 @@ function Remove-Tree([string]$Path, [switch]$KeepHidden) {
             if ($isLink) { [IO.Directory]::Delete($e.FullName, $false) }
             else { Remove-Tree "$Path\$($e.Name)" -KeepHidden:($KeepHidden -and $ExcludedDirs -notcontains $e.Name) }
         }
-        elseif ($KeepHidden -and $e.Name -match $ConflictRegex) { continue }
+        elseif ($KeepHidden -and ($e.Name -match $ConflictRegex -or (Test-FileLink $e))) { continue }
         else {
             if ($e.IsReadOnly) { $e.IsReadOnly = $false }
             $e.Delete()
@@ -224,30 +256,32 @@ function Remove-Tree([string]$Path, [switch]$KeepHidden) {
 
 function Invoke-Robocopy($P, [string]$From, [string]$To, [string[]]$Options) {
     $log = "$($P.Dir)\robocopy.log"
-    & "$env:SystemRoot\System32\robocopy.exe" $From $To /MIR /XJ /R:2 /W:2 /NP "/UNILOG:$log" @Options | Out-Null
+    # /MT:128 partage l'attente quand Dropbox retarde chaque ouverture. Mesuré : 139 fichiers en 9 s, contre 3 s par fichier.
+    & "$env:SystemRoot\System32\robocopy.exe" $From $To /MIR /XJ /MT:128 /R:2 /W:2 /NP "/UNILOG:$log" @Options | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy a échoué (code $code), un fichier est peut-être verrouillé. Détail : $log" }
 }
 
-# Miroir de $From vers $To. Quand robocopy /MIR purge un dossier en trop, il ignore /XD et /XF pour son
-# contenu, suit les jonctions et vide leur cible, même hors du projet. Ces dossiers sont donc retirés ici,
-# sans suivre les liens, puis exclus de la purge.
+# Miroir de $From vers $To. robocopy /MIR ne protège pas tout : quand il purge un dossier, ou le remplace par un
+# fichier, il ignore /XD, /XF et /XJ pour son contenu et vide la cible des jonctions, même hors du projet.
 function Copy-Mirror($P, $FromTree, [string]$From, $ToTree, [string]$To) {
+    # 1. Rien ne prend la place d'un élément que la synchro ne touche jamais.
+    foreach ($rel in @($ToTree.Links) + @($ToTree.Skipped) + @($ToTree.Conflicts)) {
+        $taken = $FromTree.Dirs.ContainsKey($rel)
+        for ($path = $rel; $path -and -not $taken; $path = Get-Parent $path) { $taken = $FromTree.Files.ContainsKey($path) }
+        if ($taken) { throw "Conflit de nom sur '$rel'. La synchro ne touche jamais un lien, un dossier exclu ou une copie en conflit, et l'autre côté a un autre élément à cet endroit. Déplacez cet élément, puis relancez : $To\$rel" }
+    }
+    # 2. Les dossiers en trop sont retirés ici, sans suivre les liens, puis exclus de la purge.
     $extra = @(foreach ($rel in $ToTree.Dirs.get_Keys()) {
-        $parent = $rel.Substring(0, [Math]::Max(0, $rel.LastIndexOf('\')))
+        $parent = Get-Parent $rel
         $isTopmost = -not $parent -or $FromTree.Dirs.ContainsKey($parent)
         if ($isTopmost -and -not $FromTree.Dirs.ContainsKey($rel) -and $FromTree.Links -notcontains $rel) { $rel }
     })
-    $hidden = @($ToTree.Links) + @($ToTree.GitDirs) + @($ToTree.Conflicts)
-    foreach ($rel in $extra) {
-        if ($FromTree.Files.ContainsKey($rel) -and @($hidden | Where-Object { Test-Under $_ $rel }).Count) {
-            throw "Le fichier '$rel' remplace un dossier qui contient encore un lien, un dépôt .git ou une copie en conflit : $To\$rel. Déplacez ce contenu, puis relancez."
-        }
-    }
     foreach ($rel in $extra) { Invoke-Retry { Remove-Tree "$To\$rel" -KeepHidden } }
 
-    $skip = @(foreach ($l in @($FromTree.Links) + @($ToTree.Links)) { "$From\$l"; "$To\$l" }) + @(foreach ($rel in $extra) { "$To\$rel" })
-    Invoke-Robocopy $P $From $To (@('/XD') + $ExcludedDirs + $skip + @('/XF') + $ConflictPatterns)
+    $links = @(foreach ($l in @($FromTree.Links) + @($ToTree.Links)) { "$From\$l"; "$To\$l" })
+    $removed = @(foreach ($rel in $extra) { "$To\$rel" })
+    Invoke-Robocopy $P $From $To (@('/XD') + $ExcludedDirs + $links + $removed + @('/XF') + $ConflictPatterns + $links)
 }
 
 # Workspace -> Dropbox. À appeler sous le verrou de synchro.
@@ -288,6 +322,10 @@ function Update-Workspace($P) {
     $base = Read-Manifest $P
     $incoming = @(Get-Changes $remote.Files $local.Files $base)
     if (-not $incoming.Count) { return }
+    if ($remote.Files.get_Count() -eq 0) {
+        Write-Output "ATTENTION : le dossier Dropbox est vide. Le workspace est conservé. Pour le renvoyer vers Dropbox : sync-now -Force."
+        return
+    }
     if (@(Get-Changes $local.Files $remote.Files $base).Count) {
         Write-Output "ATTENTION : Dropbox et le workspace ont changé tous les deux. Rien n'a été copié. Fichiers changés dans Dropbox :`n  $(($incoming | Select-Object -First 10) -join "`n  ")"
         return
@@ -436,6 +474,7 @@ function Invoke-Init {
             $clone = "$($p.Dir)\clone"
             [void][IO.Directory]::CreateDirectory($clone)
             $tree = Get-Tree $p.Source
+            Write-Output "Copie de $($tree.Files.get_Count()) fichier(s) depuis Dropbox..."
             Copy-Mirror $p $tree $p.Source (Get-Tree $clone) $clone
             # .git est copié sans filtre : une branche peut s'appeler 'dist' ou 'target'.
             foreach ($g in $tree.GitDirs) { Invoke-Robocopy $p "$($p.Source)\$g" "$clone\$g" @() }
@@ -445,6 +484,7 @@ function Invoke-Init {
             Clear-LastError $p
             Write-Log $p 'Clone OK'
             Write-Output "Workspace créé : $($p.Workspace)"
+            if ($tree.Links.Count) { Write-Output "ATTENTION : liens de Dropbox non copiés dans le workspace : $(($tree.Links | Select-Object -First 10) -join ', ')" }
         }
     }
     Write-Output "Watcher : $(Start-Watcher $p) (synchro après $(Get-IdleMinutes $p) min d'inactivité)"
@@ -536,7 +576,8 @@ function Invoke-Cleanup {
             Sync-Project $p -Overwrite:$Force
 
             $tree = Get-Tree $p.Workspace
-            $unsaved = @(Compare-Files $tree.Files (Read-Manifest $p)) + @($tree.Links) + @($tree.Conflicts)
+            $savedLinks = (Get-Tree $p.Source).Links
+            $unsaved = @(Compare-Files $tree.Files (Read-Manifest $p)) + @($tree.Links | Where-Object { $savedLinks -notcontains $_ }) + @($tree.Conflicts)
             if ($unsaved.Count) {
                 throw "Éléments du workspace absents de Dropbox (modification en cours, lien ou copie en conflit) :`n  $(($unsaved | Select-Object -First 10) -join "`n  ")"
             }

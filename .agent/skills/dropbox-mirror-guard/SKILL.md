@@ -36,7 +36,7 @@ Code de sortie : `0` = succès, `1` = refus ou échec, avec la raison sur stderr
 
 ## Procédure pour l'agent
 
-1. Lancez `init` au début de la session. Lisez le chemin `Workspace` affiché et toute ligne `ATTENTION`.
+1. Lancez `init` au début de la session. Lisez le chemin `Workspace` affiché et toute ligne `ATTENTION`. Le premier `init` d'un gros projet peut prendre plusieurs minutes, car Dropbox ralentit la lecture de ses fichiers. S'il est interrompu, relancez-le : il reprend.
 2. Faites **toutes** les modifications, installations et builds dans ce workspace. Si la session est ouverte ailleurs, demandez l'accès à ce dossier (`/add-dir` dans Claude Code).
 3. Avant de dire que le travail est dans Dropbox, lancez `sync-now` et vérifiez le code `0`.
 4. Lancez `cleanup` seulement si l'utilisateur le demande, depuis un dossier hors du workspace. Une session ouverte dans le workspace bloque sa suppression.
@@ -56,12 +56,15 @@ Demandez l'accord de l'utilisateur avant ces options :
 |---|---|
 | `Dropbox a changé depuis la dernière synchro` | Si le message conseille `init`, lancez `init`. Sinon, comparez les fichiers listés, copiez la version voulue dans le workspace, puis relancez. |
 | `ATTENTION : Dropbox et le workspace ont changé` | Même comparaison. `init` n'a rien copié. |
-| `remplace un dossier qui contient encore un lien` | Montrez à l'utilisateur ce que contient ce dossier Dropbox. Déplacez-le avec son accord. |
+| `ATTENTION : le dossier Dropbox est vide` | Le workspace est intact. Cherchez la cause avec l'utilisateur. Avec son accord, `sync-now -Force` renvoie le workspace vers Dropbox. |
+| `ATTENTION : liens de Dropbox non copiés` | Si le projet a besoin d'un de ces liens, recréez le même lien dans le workspace. |
+| `Conflit de nom` | Un lien, un `.git`, un dossier exclu ou une copie en conflit occupe ce chemin. Montrez-le à l'utilisateur, puis déplacez-le avec son accord. |
 | `Historique git local non sauvegardé` | Proposez un `git push`, puis demandez : `-IncludeGit` ou `-DiscardGit`. |
+| `Éléments du workspace absents de Dropbox` | Pour un fichier en cours d'écriture, relancez. Pour un lien ou une copie en conflit, montrez-le à l'utilisateur, puis retirez-le du workspace avec son accord. |
 | `Workspace utilisé par un autre programme` | Fermez les terminaux, éditeurs et serveurs ouverts dans le workspace. |
 | `robocopy a échoué` | Lisez le journal indiqué. Un fichier est souvent verrouillé : attendez, puis relancez. |
 
-Ne contournez pas un refus en supprimant le workspace ou en lançant `robocopy /MIR` à la main. `/MIR` traverse les jonctions et peut effacer des fichiers hors du projet.
+Ne contournez pas un refus en supprimant le workspace ou en lançant `robocopy /MIR` à la main. `/MIR` peut traverser un lien et effacer des fichiers hors du projet.
 
 Si le watcher est bloqué, Windows affiche une notification. `status` et le hook montrent la raison jusqu'à la synchro réussie suivante.
 
@@ -69,6 +72,7 @@ Si le watcher est bloqué, Windows affiche une notification. `status` et le hook
 
 - `node_modules`, `.git`, `target`, `dist`, `.next`, `.venv`, `__pycache__`, `.cache`, à tous les niveaux. `init` copie quand même `.git` vers le workspace pour que git fonctionne. Les autres sont à régénérer (`npm install`, build). `cleanup` supprime leur version locale.
 - Les jonctions, les liens symboliques et les copies en conflit.
+- Un renommage qui change seulement les majuscules (`Nom.txt` en `nom.txt`). Renommez en deux fois, avec un `sync-now` entre les deux.
 
 Un dossier supprimé du workspace est aussi supprimé de Dropbox, avec ses `node_modules` et autres dossiers régénérables. Ses copies en conflit, ses `.git` et ses liens restent dans Dropbox.
 

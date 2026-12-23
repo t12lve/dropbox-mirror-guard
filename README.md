@@ -36,7 +36,7 @@ Les commandes complètes, les messages et les limites sont dans [SKILL.md](.clau
 
 - Une copie n'écrase pas un projet Dropbox modifié ailleurs, sauf avec `-Force`.
 - Un dossier local vide ou cloné à moitié n'est jamais copié vers Dropbox.
-- Les liens ne sont jamais suivis pendant une suppression. `robocopy /MIR` seul peut vider leur cible, même hors du projet.
+- Les liens ne sont jamais suivis, ni pour copier ni pour supprimer. `robocopy /MIR` seul peut vider leur cible, même hors du projet.
 - Les copies en conflit ne sont jamais effacées, seulement mises en quarantaine à votre demande.
 - `cleanup` ne supprime rien si la copie échoue ou si des commits n'existent qu'en local.
 - Windows affiche une notification si la copie automatique est bloquée.

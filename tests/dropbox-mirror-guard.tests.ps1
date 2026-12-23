@@ -23,6 +23,7 @@ $outside = "$fixture\hors-projet"
 $work = "$root\$name"
 $state = "$guardRoot\projects\$name"
 $quarantine = "$guardRoot\quarantine\$name"
+$deep = 'long\' + ((1..5 | ForEach-Object { 'd' * 60 }) -join '\')   # dépasse 260 caractères
 $script:failures = 0
 $script:links = @()
 
@@ -51,6 +52,12 @@ function Link([string]$Path, [string]$Target) {
     [void](New-Item -ItemType Junction -Path $Path -Target $Target)
     $script:links += $Path
 }
+function Symlink([string]$Path, [string]$Target) {
+    [void][IO.Directory]::CreateDirectory((Split-Path $Path))
+    [void](New-Item -ItemType SymbolicLink -Path $Path -Target $Target)
+    $script:links += $Path
+}
+function IsLink([string]$Path) { [bool](Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue).LinkType }
 function Watchers { Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*run-watcher*$id*" } }
 function WaitFor([scriptblock]$Condition, [int]$Seconds) {
     $end = (Get-Date).AddSeconds($Seconds)
@@ -85,8 +92,10 @@ $tests = [ordered]@{
         Check 'frontmatter de SKILL.md' ((Get-Content "$skill\SKILL.md" -Raw -Encoding UTF8) -match '(?s)^---\r?\nname: dropbox-mirror-guard\r?\ndescription: \S.*?\r?\n---')
     }
     init = {
+        Put "$state\clone\a.txt" 'copie interrompue'; Put "$state\clone\reste\x.txt" 'x'
         New-Project
         Check 'code 0' ($code -eq 0)
+        Check 'clone interrompu : repris et complété' ((Text "$work\a.txt") -eq 'a' -and -not (Has "$work\reste"))
         Check 'fichiers clonés' ((Has "$work\a.txt") -and (Has "$work\src\b.txt") -and (Has "$work\keys"))
         Check '.git complet, même une branche nommée dist' (Has "$work\.git\refs\heads\dist\x")
         Check 'dossiers lourds, conflits et liens non clonés' (-not ((Has "$work\node_modules") -or (Has "$work\dist") -or (Has "$work\.cache") -or (Has "$work\lien") -or (Has "$work\seul (conflicted copy).txt")))
@@ -103,13 +112,17 @@ $tests = [ordered]@{
         Check 'homonyme refusé' ($code -eq 1)
     }
     synchro = {
+        Put "\\?\$source\$deep\f.txt" 'x'
         New-Project
+        Check 'chemin de plus de 260 caractères cloné' ([IO.File]::Exists("\\?\$work\$deep\f.txt"))
+        [IO.Directory]::Delete("\\?\$work\long", $true)
         Put "$work\a.txt" 'modifié'; Put "$work\nouveau.txt" 'n'; [IO.File]::Delete("$work\old.txt"); Put "$work\node_modules\local.js" 'l'
         [IO.File]::Delete("$work\src\b.txt"); Put "$work\src\b.txt\c.txt" 'c'
         [IO.Directory]::Delete("$work\plat", $true); Put "$work\plat" 'fichier'
         Guard sync-now $source
         Check 'code 0' ($code -eq 0)
         Check 'modification, ajout et suppression propagés' ((Text "$source\a.txt") -eq 'modifié' -and (Has "$source\nouveau.txt") -and -not (Has "$source\old.txt"))
+        Check 'dossier au chemin long supprimé' (-not (Has "$source\long"))
         Check 'fichier devenu dossier, dossier devenu fichier' ((Text "$source\src\b.txt\c.txt") -eq 'c' -and (Text "$source\plat") -eq 'fichier')
         Check 'dossiers exclus de Dropbox intacts' ((Has "$source\node_modules\m.js") -and (Has "$source\dist\d.js") -and -not (Has "$source\node_modules\local.js"))
         Check 'copies en conflit intactes' ((Has "$source\seul (conflicted copy).txt") -and (Has "$source\src\b (Copie en conflit de Léa 2026-01-02).txt"))
@@ -144,6 +157,48 @@ $tests = [ordered]@{
         Guard sync-now $source
         Check 'fichier à la place de ce dossier : refus sans perte' ($code -eq 1 -and (& $keeps) -and (Has "$outside\A\precieux.txt"))
     }
+    collisions = {
+        # Un élément du workspace prend le nom d'un élément de Dropbox que la synchro ne touche jamais.
+        New-Project
+        [IO.Directory]::Delete("$work\.git", $true)
+        foreach ($n in 'lien', '.cache', 'dist', '.git') {
+            Put "$work\$n" 'un fichier'
+            Guard sync-now $source
+            Check "fichier nommé $n : refus" ($code -eq 1 -and $out -match 'Conflit de nom')
+            [IO.File]::Delete("$work\$n")
+        }
+        Put "$work\lien\x.txt" 'x'
+        Guard sync-now $source
+        Check 'dossier à la place d''une jonction : refus' ($code -eq 1 -and $out -match 'Conflit de nom' -and -not (Has "$outside\racine\x.txt"))
+        [IO.Directory]::Delete("$work\lien", $true)
+        Check 'cibles des jonctions intactes' ((Has "$outside\racine\precieux.txt") -and (Has "$outside\cache\precieux.txt"))
+        Check 'jonctions, .git et dist intacts dans Dropbox' ((Has "$source\lien") -and (Has "$source\.cache") -and (Has "$source\.git\HEAD") -and (Has "$source\dist\d.js"))
+        Guard sync-now $source
+        Check 'noms libérés : synchro acceptée' ($code -eq 0)
+    }
+    symboliques = {
+        # Créer un lien symbolique demande des droits d'administrateur ou le mode développeur de Windows.
+        Put "$outside\cible.txt" 'cible'; Put "$outside\dossier\precieux.txt" 'p'
+        try { Symlink "$source\lien.txt" "$outside\cible.txt" }
+        catch { '  INFO   liens symboliques interdits sur cette machine : groupe non vérifié'; return }
+        Symlink "$source\liendossier" "$outside\dossier"; Put "$source\vide.txt" ''
+        Put "$source\vieux\a.txt" 'a'; Symlink "$source\vieux\lien.txt" "$outside\cible.txt"; Symlink "$source\vieux\liendossier" "$outside\dossier"
+        $intact = { (Text "$outside\cible.txt") -eq 'cible' -and (Has "$outside\dossier\precieux.txt") }
+        New-Project
+        Check 'init signale les liens et ne les copie pas' ($code -eq 0 -and $out -match 'ATTENTION.*lien\.txt' -and -not (Has "$work\lien.txt") -and -not (Has "$work\liendossier") -and (Has "$work\vide.txt"))
+        Guard status $source
+        Check 'status : rien à envoyer ni à recevoir' ($out -match 'envoyer  : 0 ' -and $out -match 'recevoir : 0 ')
+        Remove-Item -LiteralPath "$work\vieux" -Recurse -Force
+        Guard sync-now $source
+        Check 'liens gardés dans Dropbox, même dans un dossier supprimé' ($code -eq 0 -and (IsLink "$source\lien.txt") -and (IsLink "$source\liendossier") -and (IsLink "$source\vieux\lien.txt") -and (IsLink "$source\vieux\liendossier") -and -not (Has "$source\vieux\a.txt"))
+        Check 'cibles intactes' (& $intact)
+        Put "$work\lien.txt" 'nouveau'
+        Guard sync-now $source
+        Check 'fichier à la place d''un lien : refus, cible intacte' ($code -eq 1 -and $out -match 'Conflit de nom' -and (& $intact))
+        [IO.File]::Delete("$work\lien.txt"); Symlink "$work\lien.txt" "$outside\cible.txt"
+        Guard cleanup $source
+        Check 'même lien des deux côtés : cleanup réussi, cibles intactes' ($code -eq 0 -and -not (Has $work) -and (& $intact))
+    }
     distant = {
         # Changements faits dans Dropbox depuis une autre machine.
         New-Project
@@ -171,6 +226,13 @@ $tests = [ordered]@{
         Put "$source\a.txt" 'encore distant'
         Guard sync-now $source -Force
         Check '-Force : le workspace remplace Dropbox' ($code -eq 0 -and (Text "$source\a.txt") -eq 'local 2')
+        Get-ChildItem -LiteralPath $source -Force | Where-Object { 'lien', '.cache' -notcontains $_.Name } | Remove-Item -Recurse -Force
+        Guard init $source
+        Check 'Dropbox vidé : init garde le workspace' ($code -eq 0 -and $out -match 'ATTENTION' -and (Text "$work\a.txt") -eq 'local 2')
+        Guard sync-now $source
+        Check 'Dropbox vidé : synchro refusée' ($code -eq 1 -and -not (Has "$source\a.txt"))
+        Guard sync-now $source -Force
+        Check 'Dropbox vidé : -Force le restaure' ($code -eq 0 -and (Text "$source\a.txt") -eq 'local 2')
     }
     dedupe = {
         New-Project
@@ -244,6 +306,7 @@ $tests = [ordered]@{
         Guard cleanup $source
         Check 'commit local non sauvegardé : refus' ($code -eq 1 -and (Has "$work\.git\commit"))
         Put "$work\node_modules\local.js" 'l'; Link "$work\node_modules\pkg" "$outside\racine"
+        Put "\\?\$work\node_modules\$deep\m.js" 'm'
         $lock = [IO.File]::Open("$work\a.txt", 'Open', 'Read', 'Read')
         try { Guard cleanup $source -IncludeGit } finally { $lock.Dispose() }
         Check 'fichier ouvert dans le workspace : rien supprimé' ($code -eq 1 -and (Has "$work\a.txt") -and (Has "$work\node_modules\local.js"))
@@ -262,11 +325,11 @@ if ($Child) {
         # Ne supprime que ce que ce groupe a créé. Les liens d'abord, sans suivre leur cible.
         Watchers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 500
-        foreach ($link in $script:links) { if (Has $link) { [IO.Directory]::Delete($link, $false) } }
+        foreach ($link in $script:links) { if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link, $false) } elseif (Has $link) { [IO.File]::Delete($link) } }
         foreach ($path in $work, $state, $quarantine, $fixture) {
             for ($i = 0; (Has $path) -and $i -lt 5; $i++) {
                 if ($i) { Start-Sleep -Seconds 1 }
-                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "\\?\$path" -Recurse -Force -ErrorAction SilentlyContinue
             }
             if (Has $path) { $script:failures++; "  ECHEC  reste à supprimer : $path" }
         }

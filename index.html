@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dropbox Mirror Guard</title>
+<meta name="description" content="Un skill pour Claude Code et Antigravity : codez dans un dossier local, votre projet Dropbox se met à jour tout seul.">
+<meta name="color-scheme" content="light dark">
+<style>
+/* Hallmark · custom · page d'explication minimaliste · signature : les deux chemins réels et le trajet entre eux */
+:root {
+  --bg: #f3f6f4;
+  --panel: #e3eae6;
+  --ink: #14211b;
+  --soft: #4a5a52;
+  --line: #b9c6bf;
+  --accent: #0a6243;
+  --on-accent: #ffffff;
+  --sans: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111a16;
+    --panel: #1b2722;
+    --ink: #e6eeea;
+    --soft: #a3b3ab;
+    --line: #384a41;
+    --accent: #7fd6ae;
+    --on-accent: #0d1f17;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { overflow-x: clip; }
+html { scroll-padding-top: 2rem; }
+body { background: var(--bg); color: var(--ink); font: 1.0625rem/1.6 var(--sans); }
+main, footer { width: min(100% - 2.5rem, 60rem); margin-inline: auto; }
+h1, h2 { font-weight: 600; line-height: 1.1; letter-spacing: -0.02em; overflow-wrap: break-word; min-width: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.5rem, 7vw, 4.5rem); max-width: 14ch; }
+h2 { font-size: 1.75rem; }
+a { color: var(--accent); text-underline-offset: 0.2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+code, pre { font-family: var(--mono); font-size: 0.9375rem; font-variant-ligatures: none; }
+
+.hero { padding-block: clamp(3rem, 9vh, 6rem) 4.5rem; }
+.lead { margin-top: 1.25rem; max-width: 36ch; font-size: 1.25rem; line-height: 1.5; color: var(--soft); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.75rem; margin-top: 2rem; }
+.button { padding: 0.7rem 1.4rem; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-weight: 600; text-decoration: none; }
+.button:hover { text-decoration: underline; }
+.button:active { transform: translateY(1px); }
+
+.route { margin-top: 3.5rem; }
+.route p { max-width: none; }
+.place { padding: 1.1rem 1.4rem; border-radius: 6px; background: var(--panel); }
+.place span { display: block; color: var(--soft); font-size: 0.9375rem; }
+.place code { font-size: clamp(0.95rem, 2.6vw, 1.375rem); overflow-wrap: anywhere; }
+.link { margin-left: 1.4rem; padding: 1.1rem 0 1.1rem 1.4rem; border-left: 2px solid var(--accent); }
+
+section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 1.5rem 3rem; padding-block: 3.5rem; border-top: 1px solid var(--line); }
+p { max-width: 62ch; }
+section p + p, section pre + p, section p + pre { margin-top: 1rem; }
+dl { display: grid; gap: 1.25rem; }
+dt { font-weight: 600; }
+dd { color: var(--soft); max-width: 62ch; }
+pre { padding: 1.1rem 1.4rem; border-radius: 6px; background: var(--panel); overflow-x: auto; line-height: 1.7; }
+pre code { font-size: 0.875rem; }
+footer { padding-block: 2rem 4rem; border-top: 1px solid var(--line); color: var(--soft); }
+@media (max-width: 44rem) { section { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <h1>Codez sans les verrous de Dropbox</h1>
+    <p class="lead">Vous travaillez dans un dossier local. Votre projet Dropbox se met à jour tout seul.</p>
+    <div class="actions">
+      <a class="button" href="#installer">Installer</a>
+      <a href="https://github.com/t12lve/dropbox-mirror-guard">Voir le code sur GitHub</a>
+    </div>
+    <div class="route">
+      <p class="place"><span>Vous codez ici</span><code>D:\_vibe_work\MonApp</code></p>
+      <p class="link">Après 10 minutes sans modification, copie miroir</p>
+      <p class="place"><span>Dropbox reçoit le résultat ici</span><code>D:\Dropbox\MesProjets\MonApp</code></p>
+    </div>
+  </header>
+
+  <section>
+    <h2>Le problème</h2>
+    <div>
+      <p>Dropbox ouvre vos fichiers pendant que vous codez. Les builds échouent, les installations se bloquent et des copies en conflit apparaissent.</p>
+      <p>Ce skill pour Claude Code et Antigravity déplace le travail hors de Dropbox, sur le même disque.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Les commandes</h2>
+    <dl>
+      <div><dt><code>init</code></dt><dd>Clone le projet en local et démarre la surveillance.</dd></div>
+      <div><dt><code>sync-now</code></dt><dd>Copie tout de suite vers Dropbox.</dd></div>
+      <div><dt><code>status</code></dt><dd>Montre l’état et les fichiers en attente.</dd></div>
+      <div><dt><code>dedupe</code></dt><dd>Liste les copies en conflit. Avec <code>-Apply</code>, les met en quarantaine.</dd></div>
+      <div><dt><code>cleanup</code></dt><dd>Fait une dernière copie, la vérifie, puis supprime le dossier local.</dd></div>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Quand il refuse</h2>
+    <div>
+      <p>Il préfère s’arrêter plutôt que perdre un fichier. Il ne copie pas un dossier local vide, ni par-dessus un projet modifié ailleurs. Il ne supprime rien si la dernière copie échoue ou si des commits n’existent qu’en local.</p>
+      <p>Un refus de la copie automatique est écrit dans le journal, sans alerte. <code>status</code> l’affiche.</p>
+      <p><code>node_modules</code>, <code>.git</code>, <code>dist</code> et les autres dossiers lourds ne sont pas copiés vers Dropbox.</p>
+    </div>
+  </section>
+
+  <section id="installer">
+    <h2>Installer</h2>
+    <div>
+      <p>Windows 11 suffit, sans dépendance. Pour Claude Code, dans PowerShell :</p>
+<pre tabindex="0" aria-label="Commandes d’installation"><code>git clone https://github.com/t12lve/dropbox-mirror-guard
+mkdir "$HOME\.claude\skills" -Force
+cp -r dropbox-mirror-guard\.claude\skills\* "$HOME\.claude\skills"</code></pre>
+      <p>Pour Antigravity, remplacez <code>.claude\skills</code> par <code>.gemini\config\skills</code> dans les deux chemins qui commencent par <code>$HOME</code>.</p>
+      <p>Demandez ensuite à votre agent : « Utilise dropbox-mirror-guard sur D:\Dropbox\MesProjets\MonApp ».</p>
+    </div>
+  </section>
+</main>
+<footer>
+  <p><a href="https://github.com/t12lve/dropbox-mirror-guard/releases/tag/v1.0.0">Version 1.0.0</a>, code libre sous <a href="https://github.com/t12lve/dropbox-mirror-guard/blob/main/LICENSE">licence MIT</a>. Projet indépendant, sans lien avec Dropbox.</p>
+</footer>
+</body>
+</html>
